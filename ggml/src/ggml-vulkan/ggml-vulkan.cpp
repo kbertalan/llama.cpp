@@ -1288,6 +1288,13 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     }
     result.row_split = (n_rows < 4 || hsk <= row_split_max_hsk) ? 1 : 4;
 
+    // Experiment knobs for prefill (n_rows >= 32): GGML_VK_FA_SCALAR_ROW_SPLIT=1|4, GGML_VK_FA_SCALAR_BR=2|4|8|16
+    static const int env_row_split = getenv("GGML_VK_FA_SCALAR_ROW_SPLIT") ? atoi(getenv("GGML_VK_FA_SCALAR_ROW_SPLIT")) : 0;
+    static const int env_block_rows = getenv("GGML_VK_FA_SCALAR_BR") ? atoi(getenv("GGML_VK_FA_SCALAR_BR")) : 0;
+    if (n_rows >= 32 && (env_row_split == 1 || env_row_split == 4)) {
+        result.row_split = env_row_split;
+    }
+
     if (result.subgroup_size > 32 && (n_rows < 4 || hsk < (result.row_split == 1 ? 128 : 64))) {
         result.workgroup_size = result.subgroup_size * 2;
     } else {
@@ -1324,6 +1331,11 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     if (result.shmem_staging && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.shmem_staging = 0;
+    }
+
+    if (n_rows >= 32 && env_block_rows >= (int)result.row_split && env_block_rows <= 16 &&
+        (env_block_rows & (env_block_rows - 1)) == 0) {
+        result.block_rows = env_block_rows;
     }
 
     // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and run about
