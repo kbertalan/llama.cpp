@@ -1509,12 +1509,13 @@ struct vk_fa_tuning_params {
     bool flip_direct;
     bool kv_rows;
     uint32_t limit_occupancy_shmem;
+    uint32_t max_gqa_rows; // scalar: block_rows before prefill-only adjustments, 0 = use block_rows
 
     void print() const {
         std::cerr << "path=" << path << " workgroup_size=" << workgroup_size << " subgroup_size=" << subgroup_size <<
                      " block_rows=" << block_rows << " block_cols=" << block_cols << " d_split=" << d_split <<
                      " row_split=" << row_split << " shmem_staging=" << shmem_staging << " disable_subgroups=" << disable_subgroups <<
-                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
+                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << " max_gqa_rows=" << max_gqa_rows << std::endl;
     }
 };
 

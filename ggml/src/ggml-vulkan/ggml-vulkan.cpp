@@ -1347,6 +1347,26 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, 8u);
     }
 
+    // The GQA decode packing limit follows the default tile, not the prefill-only adjustments below.
+    result.max_gqa_rows = result.block_rows;
+
+    // AMD Windows driver, RDNA1/2 scalar prefill with f32 accumulation: the default tile (8 rows at row_split 1,
+    // 16 at row_split 4) spills registers (RX 6800: 238 VGPRs + 848 B scratch per lane) and runs up to 5x slower;
+    // long dispatches can then exceed the Windows GPU timeout. Half the rows compiles without scratch.
+    if (device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
+        (device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2) &&
+        f32acc && n_rows >= 32 && hsv >= 128 && !reduce_block_rows &&
+        result.block_rows > result.row_split) {
+        result.block_rows /= 2;
+    }
+
+    // Prefill (n_rows >= 32) block rows override for A/B tests: GGML_VK_FA_SCALAR_BR=2|4|8|16
+    static const int env_block_rows = getenv("GGML_VK_FA_SCALAR_BR") ? atoi(getenv("GGML_VK_FA_SCALAR_BR")) : 0;
+    if (n_rows >= 32 && env_block_rows >= (int)result.row_split && env_block_rows <= 16 &&
+        (env_block_rows & (env_block_rows - 1)) == 0) {
+        result.block_rows = env_block_rows;
+    }
+
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
@@ -9752,7 +9772,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // N=32 avoids the cm1 prefill block_rows doubling
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
-    const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
+    const uint32_t max_gqa = std::min(tuning_params.max_gqa_rows ? tuning_params.max_gqa_rows : tuning_params.block_rows, 32u);
     const bool is_intel = ctx->device->vendor_id == VK_VENDOR_ID_INTEL;
 
     // Oversized GQA tiles can be slower on Intel's scalar path.
