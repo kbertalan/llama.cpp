@@ -9777,6 +9777,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (gqa_ratio == 1) {
         tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+
+        // Scalar FA prefill block rows override: GGML_VK_FA_SCALAR_BR=1|2|4|8|16. Applied only here, to the dispatch
+        // tile of a batch with >= 32 query tokens and no GQA packing, so decode, GQA packing, token folding and the
+        // max_gqa probe keep the default tile. Skipped if the tile does not fit in shared memory.
+        static const int env_block_rows = getenv("GGML_VK_FA_SCALAR_BR") ? atoi(getenv("GGML_VK_FA_SCALAR_BR")) : 0;
+        if (env_block_rows > 0 && tuning_params.path == FA_SCALAR && neq1 >= 32 &&
+            env_block_rows >= (int)tuning_params.row_split && env_block_rows <= 16 &&
+            (env_block_rows & (env_block_rows - 1)) == 0) {
+            vk_fa_tuning_params br_params = tuning_params;
+            br_params.block_rows = env_block_rows;
+            if (ggml_vk_flash_attn_scalar_shmem_support(ctx->device, br_params, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+                tuning_params = br_params;
+            }
+        }
     }
 
     float scale         = 1.0f;

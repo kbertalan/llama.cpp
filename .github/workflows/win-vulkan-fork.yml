@@ -1,0 +1,58 @@
+# Fork branch: full Windows x64 Vulkan package (binaries + CPU variants + ggml-vulkan.dll), so the box
+# does not depend on a matching upstream release. Mirrors release.yml windows-cpu + windows (vulkan).
+name: win-vulkan-fork
+
+on:
+  push:
+    branches: [rdna2-fa-br, rdna2-fa-br-prefill]
+  workflow_dispatch:
+
+jobs:
+  windows-vulkan-full:
+    runs-on: windows-2025-vs2026
+    env:
+      VULKAN_VERSION: 1.4.357.0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Vulkan SDK
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Install LLVM
+        run: |
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DGGML_OPENMP=ON ^
+            -DGGML_OPENMP_FETCH=ON ^
+            -DGGML_VULKAN=ON
+          cmake --build build --config Release
+
+      - name: Pack
+        run: |
+          git rev-parse --short HEAD > build\bin\Release\FORK_COMMIT.txt
+          7z a -snl llama-bin-win-vulkan-x64-fork.zip .\build\bin\Release\*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: llama-bin-win-vulkan-x64-fork
+          path: llama-bin-win-vulkan-x64-fork.zip
