@@ -9598,70 +9598,109 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
     return uint64_t(bias_sh) + iq_shmem + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
 }
 
-// FA dequant-KV scratch (prealloc_x) guard. The scratch holds the whole K/V of one layer in f16 and grows with the
-// context, so it is reallocated (submit + wait + free + alloc) many times during a long prefill, once per backend
-// context (an MTP draft context keeps its own copy). On a device that is already near or over its memory budget
-// (e.g. WDDM on Windows), growing it makes the OS page device memory out and the GPU stalls for seconds per ubatch.
-// GGML_VK_FA_DEQUANT_KV: unset/1 = guarded (skip the path when the growth does not fit the budget), 0 = never use
-// the path, 2 = always use it (upstream behaviour). GGML_VK_FA_DEQUANT_KV_MARGIN_MIB (default 256) is the budget
-// headroom kept free. GGML_VK_FA_DEQUANT_KV_LOG=1 logs every growth decision.
+// FA dequant-KV scratch (prealloc_x) guard. The dequant-KV path writes the whole K/V of one layer in f16 into
+// prealloc_x and reads it back, per FA call (~2 x 100 MiB per layer per ubatch at 50k context). prealloc_x is shared
+// with other ops and is (re)allocated many times during a long prefill, once per backend context. When the device is
+// at its memory budget at that moment (WDDM on Windows: heapUsage == heapBudget), the new buffer is likely not
+// resident in VRAM, and the path turns into PCIe traffic that grows with the context (RX 6800, Qwen4-35B-A3B at 196k:
+// 50k prefill 123 s without the path vs 340-540 s with it). So the budget is sampled whenever prealloc_x is
+// (re)allocated, and the path is skipped while the current buffer was allocated without headroom, or when growing
+// it would not fit.
+// GGML_VK_FA_DEQUANT_KV: unset/1 = guarded, 0 = never use the path, 2 = always (upstream behaviour).
+// GGML_VK_FA_DEQUANT_KV_MARGIN_MIB (default 256): budget headroom required. GGML_VK_FA_DEQUANT_KV_LOG=1: log every
+// budget sample (otherwise only the first low-budget one per context).
 static constexpr uint64_t VK_FA_DEQUANT_KV_STEP = 32ull * 1024 * 1024;
 
 static uint64_t ggml_vk_fa_dequant_kv_scratch_size(uint64_t need) {
     return ROUNDUP_POW2(need, VK_FA_DEQUANT_KV_STEP);
 }
 
-static bool ggml_vk_fa_dequant_kv_allowed(ggml_backend_vk_context * ctx, uint64_t need) {
+static int ggml_vk_fa_dequant_kv_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_VK_FA_DEQUANT_KV");
         return e ? atoi(e) : 1;
     }();
+    return mode;
+}
+
+static uint64_t ggml_vk_fa_dequant_kv_margin() {
     static const uint64_t margin = [] {
         const char * e = getenv("GGML_VK_FA_DEQUANT_KV_MARGIN_MIB");
         return (e ? std::stoull(e) : 256ull) * 1024 * 1024;
     }();
-    static const bool log = getenv("GGML_VK_FA_DEQUANT_KV_LOG") != nullptr;
+    return margin;
+}
 
-    if (mode == 0) {
-        return false;
-    }
-    const uint64_t have = ctx->prealloc_x ? ctx->prealloc_x->size : 0;
-    if (need <= have || need <= ctx->prealloc_size_x) {
-        return true; // no growth needed
-    }
-    if (mode == 2 || ctx->device->idx >= vk_instance.device_supports_membudget.size() ||
+// Free device-local budget in bytes, or UINT64_MAX when VK_EXT_memory_budget is not available.
+static uint64_t ggml_vk_device_free_budget(ggml_backend_vk_context * ctx, uint64_t * budget_out, uint64_t * usage_out) {
+    *budget_out = *usage_out = 0;
+    if (ctx->device->idx >= vk_instance.device_supports_membudget.size() ||
         !vk_instance.device_supports_membudget[ctx->device->idx]) {
-        return true;
+        return UINT64_MAX;
     }
-
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgetprops;
     vk::PhysicalDeviceMemoryProperties2 memprops = {};
     memprops.pNext = &budgetprops;
     ctx->device->physical_device.getMemoryProperties2(&memprops);
-    uint64_t free_budget = 0, budget_sum = 0, usage_sum = 0;
+    uint64_t free_budget = 0;
     for (uint32_t i = 0; i < memprops.memoryProperties.memoryHeapCount; ++i) {
         const vk::MemoryHeap & heap = memprops.memoryProperties.memoryHeaps[i];
         if (!(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
             continue;
         }
         const uint64_t budget = std::min<uint64_t>(budgetprops.heapBudget[i], heap.size);
-        budget_sum += budget;
-        usage_sum += budgetprops.heapUsage[i];
+        *budget_out += budget;
+        *usage_out += budgetprops.heapUsage[i];
         free_budget += budget > budgetprops.heapUsage[i] ? budget - budgetprops.heapUsage[i] : 0;
     }
-    // the old buffer is freed before the new one is allocated, but a driver may not return it at once
-    const uint64_t growth = ggml_vk_fa_dequant_kv_scratch_size(need) - std::min(have, ggml_vk_fa_dequant_kv_scratch_size(need));
-    const bool ok = free_budget >= growth + margin;
-    if (log || (!ok && !ctx->fa_dequant_kv_skip_logged)) {
-        GGML_LOG_INFO("ggml_vulkan: FA dequant-KV scratch %s: need %.1f MiB (have %.1f), device budget %.1f MiB, "
-                      "usage %.1f MiB, free %.1f MiB, margin %.1f MiB\n",
-                      ok ? "grow" : "SKIP (budget)", need / 1048576.0, have / 1048576.0, budget_sum / 1048576.0,
-                      usage_sum / 1048576.0, free_budget / 1048576.0, margin / 1048576.0);
-        if (!ok) {
+    return free_budget;
+}
+
+static void ggml_vk_fa_dequant_kv_log(ggml_backend_vk_context * ctx, const char * what, uint64_t size, uint64_t budget, uint64_t usage, uint64_t free_budget, bool low) {
+    static const bool log = getenv("GGML_VK_FA_DEQUANT_KV_LOG") != nullptr;
+    if (log || (low && !ctx->fa_dequant_kv_skip_logged)) {
+        GGML_LOG_INFO("ggml_vulkan: FA dequant-KV %s %.1f MiB: device budget %.1f MiB, usage %.1f MiB, free %.1f MiB, "
+                      "margin %.1f MiB -> %s\n", what, size / 1048576.0, budget / 1048576.0, usage / 1048576.0,
+                      free_budget / 1048576.0, ggml_vk_fa_dequant_kv_margin() / 1048576.0, low ? "path OFF" : "path on");
+        if (low) {
             ctx->fa_dequant_kv_skip_logged = true;
         }
     }
-    return ok;
+}
+
+// called after prealloc_x was (re)allocated: was there headroom left?
+static void ggml_vk_fa_dequant_kv_sample_budget(ggml_backend_vk_context * ctx) {
+    if (ggml_vk_fa_dequant_kv_mode() != 1) {
+        return;
+    }
+    uint64_t budget, usage;
+    const uint64_t free_budget = ggml_vk_device_free_budget(ctx, &budget, &usage);
+    ctx->fa_dequant_kv_low_budget = free_budget < ggml_vk_fa_dequant_kv_margin();
+    ggml_vk_fa_dequant_kv_log(ctx, "prealloc_x allocated", ctx->prealloc_x ? ctx->prealloc_x->size : 0, budget, usage,
+                              free_budget, ctx->fa_dequant_kv_low_budget);
+}
+
+static bool ggml_vk_fa_dequant_kv_allowed(ggml_backend_vk_context * ctx, uint64_t need) {
+    const int mode = ggml_vk_fa_dequant_kv_mode();
+    if (mode == 0) {
+        return false;
+    }
+    if (mode == 2) {
+        return true;
+    }
+    const uint64_t have = ctx->prealloc_x ? ctx->prealloc_x->size : 0;
+    if (need <= have || need <= ctx->prealloc_size_x) {
+        // no growth: usable only if the current buffer was allocated with headroom
+        return !ctx->fa_dequant_kv_low_budget;
+    }
+    uint64_t budget, usage;
+    const uint64_t free_budget = ggml_vk_device_free_budget(ctx, &budget, &usage);
+    const uint64_t size = ggml_vk_fa_dequant_kv_scratch_size(need);
+    // the old buffer is freed before the new one is allocated, but a driver may not return it at once
+    const uint64_t growth = size - std::min(have, size);
+    const bool low = free_budget != UINT64_MAX && free_budget < growth + ggml_vk_fa_dequant_kv_margin();
+    ggml_vk_fa_dequant_kv_log(ctx, "grow to", size, budget, usage, free_budget, low);
+    return !low;
 }
 
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
@@ -14589,6 +14628,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             ggml_vk_destroy_buffer(ctx->prealloc_x);
         }
         ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_x);
+        ggml_vk_fa_dequant_kv_sample_budget(ctx);
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
