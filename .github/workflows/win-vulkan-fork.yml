@@ -4,7 +4,7 @@ name: win-vulkan-fork
 
 on:
   push:
-    branches: [rdna2-fa-br, rdna2-fa-br-prefill]
+    branches: [rdna2-fa-br, rdna2-fa-br-prefill, rdna2-fa-br-prefill-kvguard]
   workflow_dispatch:
 
 jobs:
